@@ -1,0 +1,357 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Pixel-Gather Observer</title>
+    <style>
+      :root {
+        --bg: #f4f1ea;
+        --panel: #fffdf8;
+        --line: #dbd3c3;
+        --text: #1f1f1f;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        font-family: "IBM Plex Sans", "Segoe UI", sans-serif;
+        color: var(--text);
+        background: radial-gradient(circle at top left, #f6efe1 0%, #efe9dd 60%, #e9e3d8 100%);
+      }
+      .layout {
+        display: grid;
+        grid-template-columns: 1fr 360px;
+        min-height: 100vh;
+      }
+      .stage {
+        padding: 20px;
+      }
+      .panel {
+        border-left: 1px solid var(--line);
+        background: var(--panel);
+        padding: 16px;
+      }
+      canvas {
+        width: 100%;
+        max-width: 980px;
+        border: 1px solid var(--line);
+        image-rendering: pixelated;
+        background: #f4f1ea;
+      }
+      h1 {
+        margin: 0 0 12px;
+        font-size: 18px;
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 12px;
+      }
+      th,
+      td {
+        border-bottom: 1px solid #eee5d5;
+        text-align: left;
+        padding: 6px 4px;
+      }
+      .meta {
+        margin-top: 12px;
+        font-size: 12px;
+        color: #5a5348;
+      }
+      @media (max-width: 960px) {
+        .layout {
+          grid-template-columns: 1fr;
+        }
+        .panel {
+          border-left: none;
+          border-top: 1px solid var(--line);
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="layout">
+      <section class="stage">
+        <h1>Pixel-Gather Live Observer</h1>
+        <canvas id="canvas" width="960" height="540"></canvas>
+        <div class="meta" id="meta">Connecting...</div>
+      </section>
+      <aside class="panel">
+        <h1>Agents</h1>
+        <div id="state-panel"></div>
+        <h1 style="margin-top: 16px">Zones</h1>
+        <div id="zone-panel"></div>
+        <h1 style="margin-top: 16px">Metrics</h1>
+        <div id="metrics-panel"></div>
+        <h1 style="margin-top: 16px">Recent Events</h1>
+        <div id="history-panel"></div>
+      </aside>
+    </div>
+
+    <script>
+      const stateMap = new Map();
+      const urlToken = new URLSearchParams(window.location.search).get('token');
+      const canvas = document.getElementById('canvas');
+      const panel = document.getElementById('state-panel');
+      const zonePanel = document.getElementById('zone-panel');
+      const metricsPanel = document.getElementById('metrics-panel');
+      const historyPanel = document.getElementById('history-panel');
+      const meta = document.getElementById('meta');
+      const ctx = canvas.getContext('2d');
+      const recentTransitions = [];
+      const sceneAgents = new Map();
+      let liveMetrics = null;
+      const zones = [
+        { name: 'workspace', label: 'Workspace', x: 40, y: 330, width: 360, height: 170, color: '#E8F5E9' },
+        { name: 'library', label: 'Library', x: 680, y: 60, width: 240, height: 180, color: '#E3F2FD' },
+        { name: 'queue', label: 'Queue', x: 350, y: 300, width: 260, height: 160, color: '#FFF8E1' },
+        { name: 'incident', label: 'Incident', x: 300, y: 40, width: 280, height: 140, color: '#FFEBEE' },
+        { name: 'lounge', label: 'Lounge', x: 80, y: 200, width: 260, height: 120, color: '#ECEFF1' }
+      ];
+
+      const colors = {
+        typing: '#4CAF50',
+        reading: '#2196F3',
+        waiting: '#FFC107',
+        idle: '#9E9E9E',
+        error: '#F44336'
+      };
+
+      function hashString(input) {
+        let hash = 2166136261;
+        for (let i = 0; i < input.length; i += 1) {
+          hash ^= input.charCodeAt(i);
+          hash = (hash * 16777619) >>> 0;
+        }
+        return hash >>> 0;
+      }
+
+      function targetForState(actorId, state) {
+        const hash = hashString(actorId);
+        const lane = hash % 6;
+        const jitterX = ((hash >> 4) % 18) - 9;
+        const jitterY = ((hash >> 9) % 12) - 6;
+
+        if (state === 'typing') return { x: 90 + lane * 110 + jitterX, y: canvas.height - 180 + jitterY };
+        if (state === 'reading') return { x: canvas.width - 180 - lane * 22 + jitterX, y: 110 + lane * 20 + jitterY };
+        if (state === 'waiting') return { x: canvas.width / 2 - 120 + lane * 35 + jitterX, y: canvas.height / 2 + 80 + jitterY };
+        if (state === 'error') return { x: canvas.width / 2 - 140 + lane * 40 + jitterX, y: 90 + jitterY };
+        return { x: 120 + lane * 120 + jitterX, y: canvas.height / 2 + 20 + jitterY };
+      }
+
+      function zoneForState(state) {
+        if (state === 'typing') return 'workspace';
+        if (state === 'reading') return 'library';
+        if (state === 'waiting') return 'queue';
+        if (state === 'error') return 'incident';
+        return 'lounge';
+      }
+
+      function syncSceneAgents(states) {
+        const activeIds = new Set();
+        states.forEach((state) => {
+          activeIds.add(state.actorId);
+          const target = targetForState(state.actorId, state.state);
+          if (!sceneAgents.has(state.actorId)) {
+            sceneAgents.set(state.actorId, {
+              actorId: state.actorId,
+              state: state.state,
+              x: canvas.width / 2,
+              y: canvas.height / 2,
+              targetX: target.x,
+              targetY: target.y,
+              phase: 0
+            });
+            return;
+          }
+          const agent = sceneAgents.get(state.actorId);
+          agent.state = state.state;
+          agent.targetX = target.x;
+          agent.targetY = target.y;
+        });
+
+        [...sceneAgents.keys()].forEach((id) => {
+          if (!activeIds.has(id)) sceneAgents.delete(id);
+        });
+      }
+
+      function stepScene(dtSec) {
+        const speedByState = { typing: 88, reading: 64, waiting: 52, idle: 40, error: 110 };
+        sceneAgents.forEach((agent) => {
+          const dx = agent.targetX - agent.x;
+          const dy = agent.targetY - agent.y;
+          const dist = Math.hypot(dx, dy);
+          const speed = speedByState[agent.state] || 50;
+          if (dist > 0.001) {
+            const maxStep = speed * dtSec;
+            const factor = Math.min(1, maxStep / dist);
+            agent.x += dx * factor;
+            agent.y += dy * factor;
+          }
+          agent.phase += dtSec * (agent.state === 'idle' ? 2 : 6);
+        });
+      }
+
+      function drawAgent(agent) {
+        const x = Math.round(agent.x);
+        const y = Math.round(agent.y);
+        const stepOffset = Math.round(Math.sin(agent.phase) * 3);
+
+        ctx.fillStyle = colors[agent.state] || '#9E9E9E';
+        ctx.fillRect(x, y, 18, 18);
+        ctx.fillStyle = '#202020';
+        ctx.fillRect(x + 5, y - 8, 8, 8);
+        ctx.fillRect(x + 2, y + 18 + stepOffset, 5, 6);
+        ctx.fillRect(x + 11, y + 18 - stepOffset, 5, 6);
+        ctx.fillStyle = '#101010';
+        ctx.font = '12px monospace';
+        ctx.fillText(agent.actorId, x - 8, y + 34);
+        ctx.fillText(agent.state, x - 8, y + 48);
+      }
+
+      function renderCanvas() {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = '#F4F1EA';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        ctx.fillStyle = '#E4DECF';
+        for (let x = 0; x < canvas.width; x += 16) ctx.fillRect(x, 0, 1, canvas.height);
+        for (let y = 0; y < canvas.height; y += 16) ctx.fillRect(0, y, canvas.width, 1);
+
+        zones.forEach((zone) => {
+          ctx.fillStyle = zone.color;
+          ctx.fillRect(zone.x, zone.y, zone.width, zone.height);
+          ctx.fillStyle = '#6b6254';
+          ctx.font = '11px monospace';
+          ctx.fillText(zone.label, zone.x + 6, zone.y + 14);
+        });
+
+        sceneAgents.forEach((agent) => drawAgent(agent));
+      }
+
+      function renderPanel(states) {
+        const rows = states
+          .map(
+            (s) =>
+              `<tr><td>${s.actorId}</td><td>${s.state}</td><td>${s.reason}</td><td>${new Date(
+                s.updatedAt
+              ).toLocaleTimeString()}</td></tr>`
+          )
+          .join('');
+        panel.innerHTML = `<table><thead><tr><th>Actor</th><th>State</th><th>Reason</th><th>At</th></tr></thead><tbody>${rows}</tbody></table>`;
+      }
+
+      function renderAll() {
+        const states = [...stateMap.values()];
+        syncSceneAgents(states);
+        renderPanel(states);
+        renderZoneLegend(states);
+        renderHistory();
+      }
+
+      function withToken(path) {
+        if (!urlToken) return path;
+        const separator = path.includes('?') ? '&' : '?';
+        return `${path}${separator}token=${encodeURIComponent(urlToken)}`;
+      }
+
+      function renderHistory() {
+        const rows = recentTransitions
+          .slice(-12)
+          .reverse()
+          .map((t) => `<tr><td>${t.actorId}</td><td>${t.nextState}</td><td>${t.reason}</td></tr>`)
+          .join('');
+        historyPanel.innerHTML = `<table><thead><tr><th>Actor</th><th>State</th><th>Reason</th></tr></thead><tbody>${rows}</tbody></table>`;
+      }
+
+      function renderMetrics() {
+        if (!liveMetrics) {
+          metricsPanel.innerHTML = '<div class="meta">No metrics yet</div>';
+          return;
+        }
+
+        metricsPanel.innerHTML = `<table><tbody>
+          <tr><th style="text-align:left">Events</th><td>${liveMetrics.eventsTotal}</td></tr>
+          <tr><th style="text-align:left">Parse Errors</th><td>${liveMetrics.parseErrorsTotal}</td></tr>
+          <tr><th style="text-align:left">Proc Errors</th><td>${liveMetrics.processingErrorsTotal}</td></tr>
+          <tr><th style="text-align:left">Avg Ms</th><td>${Number(liveMetrics.avgProcessingMs).toFixed(2)}</td></tr>
+          <tr><th style="text-align:left">Events/Min</th><td>${Number(liveMetrics.eventsPerMinute).toFixed(2)}</td></tr>
+          <tr><th style="text-align:left">Uptime Ms</th><td>${liveMetrics.uptimeMs}</td></tr>
+        </tbody></table>`;
+      }
+
+      function renderZoneLegend(states) {
+        const counts = { workspace: 0, library: 0, queue: 0, incident: 0, lounge: 0 };
+        states.forEach((state) => {
+          const zone = zoneForState(state.state);
+          counts[zone] += 1;
+        });
+
+        zonePanel.innerHTML = `<table><tbody>
+          <tr><th style="text-align:left">Workspace</th><td>${counts.workspace}</td></tr>
+          <tr><th style="text-align:left">Library</th><td>${counts.library}</td></tr>
+          <tr><th style="text-align:left">Queue</th><td>${counts.queue}</td></tr>
+          <tr><th style="text-align:left">Incident</th><td>${counts.incident}</td></tr>
+          <tr><th style="text-align:left">Lounge</th><td>${counts.lounge}</td></tr>
+        </tbody></table>`;
+      }
+
+      async function bootstrap() {
+        const historySnapshot = await fetch(withToken('/history')).then((r) => r.json());
+        (historySnapshot.transitions || []).forEach((transition) => {
+          recentTransitions.push(transition);
+        });
+
+        const snapshot = await fetch(withToken('/state')).then((r) => r.json());
+        (snapshot.actors || []).forEach((actor) => stateMap.set(actor.actorId, actor));
+        liveMetrics = await fetch(withToken('/metrics')).then((r) => r.json());
+        renderAll();
+        renderMetrics();
+        startAnimationLoop();
+
+        const events = new EventSource(withToken('/events'));
+        const metricsEvents = new EventSource(withToken('/metrics/live'));
+        events.addEventListener('ready', () => {
+          meta.textContent = 'Connected';
+        });
+        events.addEventListener('heartbeat', () => {
+          meta.textContent = `Connected - ${new Date().toLocaleTimeString()}`;
+        });
+        events.addEventListener('transition', (event) => {
+          const transition = JSON.parse(event.data);
+          recentTransitions.push(transition);
+          stateMap.set(transition.actorId, {
+            actorId: transition.actorId,
+            state: transition.nextState,
+            reason: transition.reason,
+            updatedAt: transition.at
+          });
+          renderAll();
+        });
+
+        metricsEvents.addEventListener('metrics', (event) => {
+          liveMetrics = JSON.parse(event.data);
+          renderMetrics();
+        });
+      }
+
+      let lastAnimationTs = performance.now();
+      function startAnimationLoop() {
+        function tick(ts) {
+          const dt = Math.max(0, ts - lastAnimationTs) / 1000;
+          lastAnimationTs = ts;
+          stepScene(dt);
+          renderCanvas();
+          requestAnimationFrame(tick);
+        }
+        requestAnimationFrame(tick);
+      }
+
+      bootstrap().catch((error) => {
+        meta.textContent = `Error: ${String(error)}`;
+      });
+    </script>
+  </body>
+</html>

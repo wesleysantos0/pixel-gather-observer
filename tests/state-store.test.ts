@@ -1,0 +1,17 @@
+import { describe, expect, it } from 'vitest';
+import { StateStore } from '../src/core/state-store.js';
+
+describe('StateStore', () => {
+  it('updates and returns actor state', () => {
+    const store = new StateStore();
+    store.apply({
+      actorId: 'agent-1',
+      nextState: 'typing',
+      reason: 'tool_call',
+      at: '2026-03-24T14:00:00.000Z'
+    });
+
+    const state = store.get('agent-1');
+    expect(state?.state).toBe('typing');
+  });
+});
